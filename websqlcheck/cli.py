@@ -1,12 +1,15 @@
 import argparse
+import sys
+from contextlib import nullcontext
 from pathlib import Path
 from rich.console import Console
 from rich.text import Text
-from .engine import Scanner, ScanConfig
+from .engine import Scanner, ScanConfig, MAX_TARGETS
 from .http import DEFAULT_MAX_RESPONSE_BYTES
 from .request import Target, parse_headers, parse_raw_request
-from .report import Reporter
-from .scope import Scope, ScopeError, split_url
+from .report import Reporter, safe_url, clean_text
+from .scope import Scope, ScopeError
+from .http import valid_destination
 
 console = Console()
 
@@ -26,9 +29,10 @@ def show_banner():
 
 def build_parser():
     p = argparse.ArgumentParser(prog="websql_check", description="SQL injection detection toolkit")
-    p.add_argument("-f", "--file")
-    p.add_argument("--stdin", action="store_true")
-    p.add_argument("--request-file")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("-f", "--file")
+    source.add_argument("--stdin", action="store_true")
+    source.add_argument("--request-file")
     p.add_argument("--base-url")
     p.add_argument("-m", "--method", default="GET")
     p.add_argument("-d", "--data", default="")
@@ -53,68 +57,73 @@ def build_parser():
 def load_targets(args):
     headers = parse_headers(args.header)
     if args.request_file:
-        if not args.base_url:
-            raise SystemExit("--base-url is required with --request-file when the request target is relative")
-        target = parse_raw_request(args.request_file, args.base_url)
-        return [target], headers
+        return [parse_raw_request(args.request_file, args.base_url)], headers
     targets = []
-    if args.file:
-        for line in Path(args.file).read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if line:
-                targets.append(Target(line, args.method.upper(), headers, args.data, args.content_type))
-    elif args.stdin:
-        import sys
-        for line in sys.stdin:
-            line = line.strip()
-            if line:
-                targets.append(Target(line, args.method.upper(), headers, args.data, args.content_type))
-    else:
-        raise SystemExit("Provide --file, --stdin, or --request-file")
+    with (open(args.file, encoding="utf-8") if args.file else nullcontext(sys.stdin)) as source:
+        while True:
+            line = source.readline(16386)
+            if not line:
+                break
+            if len(line) > 16385:
+                raise ValueError("Target URL too long")
+            if line.strip():
+                if len(targets) >= MAX_TARGETS:
+                    raise ValueError("Too many targets")
+                targets.append(Target(line.strip(), args.method.upper(), headers, args.data, args.content_type))
+    if not targets:
+        raise ValueError("No targets supplied")
     return targets, headers
+
 
 def render_finding(finding) -> Text:
     line = Text()
     line.append(finding.technique.upper(), style="red")
     line.append(" ")
-    line.append(str(finding.parameter), style="bold")
-    line.append(f" {finding.confidence} {finding.url}")
+    line.append(clean_text(finding.parameter), style="bold")
+    line.append(f" {finding.confidence} {safe_url(finding.url)}")
     return line
 
 def check_output_path(parser, path):
     out = Path(path)
-    if out.is_dir() or not out.parent.is_dir():
-        parser.error(f"cannot write report to {path!r}: directory does not exist or path is a directory")
+    if not path or out.is_symlink() or out.exists() or not out.parent.is_dir():
+        parser.error("Choose a new report file in an existing directory")
+
 
 def main():
     parser = build_parser()
     show_banner()
     args = parser.parse_args()
-    if args.output:
+    if args.output is not None:
         check_output_path(parser, args.output)
     try:
         scope = Scope.parse(args.scope) if args.scope else None
-    except ScopeError as exc:
-        parser.error(str(exc))
-    targets, headers = load_targets(args)
-    valid = []
-    for target in targets:
-        if split_url(target.url) is None:
-            console.print(Text.assemble(("Warning: ", "yellow"), f"skipping invalid target {target.url!r} (an absolute http:// or https:// URL is required)"))
-        else:
-            valid.append(target)
-    targets = valid
+    except ScopeError:
+        parser.error("Invalid scope entry")
+    if args.proxy and not valid_destination(args.proxy):
+        parser.error("Expected an HTTP(S) proxy without embedded credentials")
     techniques = tuple(x.strip().lower() for x in args.techniques.split(",") if x.strip())
-    config = ScanConfig(method=args.method.upper(), body=args.data, content_type=args.content_type, workers=max(1, args.workers), timeout=max(1, args.timeout), proxy=args.proxy, retries=max(0, args.retries), rate=max(0.0, args.rate), verify_tls=not args.insecure, techniques=techniques, delay=max(2, args.delay), baseline_requests=max(1, args.baseline), scope=scope, max_response_bytes=args.max_response_bytes)
-    scanner = Scanner(config, headers)
-    findings = scanner.scan(targets)
-    if args.output:
-        Reporter(findings).write(args.output, args.format)
+    if not techniques or set(techniques) - {"error", "boolean", "time", "union"}:
+        parser.error("Invalid techniques")
+    if args.insecure:
+        console.print("Warning: TLS certificate verification disabled", style="yellow")
+    try:
+        config = ScanConfig(method=args.method.upper(), body=args.data, content_type=args.content_type,
+                            workers=args.workers, timeout=args.timeout, proxy=args.proxy, retries=args.retries,
+                            rate=args.rate, verify_tls=not args.insecure, techniques=techniques, delay=args.delay,
+                            baseline_requests=args.baseline, scope=scope, max_response_bytes=args.max_response_bytes)
+        targets, headers = load_targets(args)
+        findings = Scanner(config, headers).scan(targets)
+        if args.output:
+            Reporter(findings).write(args.output, args.format)
+    except (OSError, UnicodeError):
+        parser.error("Unable to read input or create report")
+    except ValueError as exc:
+        parser.error(str(exc))
     console.print(Text.assemble("\n", ("Findings: ", "bold"), str(len(findings))))
     for finding in findings:
         console.print(render_finding(finding), soft_wrap=True)
     if args.output:
-        console.print(Text.assemble(("Report written: ", "green"), args.output))
+        console.print(Text.assemble(("Report written: ", "green"), clean_text(args.output)))
     if args.exit_on_find and findings:
         raise SystemExit(2)
 
