@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from statistics import median
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
+import math
 import random
 import socket
 import threading
@@ -128,8 +129,19 @@ class _GuardedAdapter(HTTPAdapter):
         return manager
 
 
+def valid_destination(url):
+    return split_url(url) is not None and urlsplit(url).username is None
+
+
 class HttpClient:
     def __init__(self, timeout: int = 10, proxy: Optional[str] = None, headers: Optional[Dict[str, str]] = None, retries: int = 1, delay: float = 0.0, verify_tls: bool = True, scope_check: Optional[Callable[[str], bool]] = None, max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES, max_redirects: int = DEFAULT_MAX_REDIRECTS):
+        if not 0 < timeout <= 120 or not 0 <= retries <= 5 or not 0 <= max_redirects <= 10:
+            raise ValueError("Invalid HTTP limits")
+        if not 1 <= max_bytes <= 16 * 1024 * 1024 or not math.isfinite(delay) or not 0 <= delay <= 60:
+            raise ValueError("Invalid response size or delay")
+        if not isinstance(verify_tls, bool):
+            raise ValueError("TLS verification must be explicitly enabled or disabled")
+        self.wait_for_slot = None
         self.timeout = timeout
         self.proxies = {"http": proxy, "https": proxy} if proxy else None
         self.base_headers = dict(headers or {})
@@ -137,15 +149,20 @@ class HttpClient:
         self.delay = max(0.0, delay)
         self.verify_tls = verify_tls
         self.scope_check = scope_check
-        self.max_bytes = max(1024, int(max_bytes))
+        self.max_bytes = int(max_bytes)
         self.max_redirects = max(0, max_redirects)
         self.exchange_deadline = max(self.timeout * 3, 5)
         self.session = requests.Session()
+        self.session.trust_env = False
         adapter = _GuardedAdapter()
         self.session.mount("http://", adapter)
         self.session.mount("https://", adapter)
 
     def _redirect_allowed(self, from_url: str, to_url: str) -> bool:
+        if not valid_destination(to_url):
+            return False
+        if urlsplit(from_url).scheme == "https" and urlsplit(to_url).scheme != "https":
+            return False
         if self.scope_check is not None:
             return bool(self.scope_check(to_url))
         return same_origin(from_url, to_url)
@@ -174,17 +191,24 @@ class HttpClient:
         if "User-Agent" not in merged:
             merged["User-Agent"] = random.choice(USER_AGENTS)
         merged.update(headers or {})
-        if self.scope_check is not None and not self.scope_check(url):
+        for key in ("Host", "Proxy-Authorization", "Transfer-Encoding", "Content-Length"):
+            merged.pop(key, None)
+        if not valid_destination(url) or (self.scope_check is not None and not self.scope_check(url)):
             return HttpResult(url, 0, {}, "", 0.0, "request blocked: target outside scope")
         last_error = None
         for attempt in range(self.retries + 1):
             if self.delay:
                 time.sleep(self.delay)
+            if self.wait_for_slot:
+                self.wait_for_slot()
             started = time.perf_counter()
             try:
                 return self._send(method.upper(), url, params, data, json_data, merged, started)
-            except requests.RequestException as exc:
-                last_error = str(exc)
+            except (requests.RequestException, OSError, ValueError) as exc:
+                last_error = ("request not complete within deadline" if isinstance(exc, requests.exceptions.Timeout)
+                              else type(exc).__name__)
+                if isinstance(exc, (requests.exceptions.SSLError, ValueError)):
+                    break
                 if attempt < self.retries:
                     time.sleep(min(2 ** attempt, 4))
         return HttpResult(url, 0, {}, "", 0.0, last_error)
@@ -212,20 +236,38 @@ class HttpClient:
         current_url, current_method = url, method
         current_headers, current_params = headers, params
         current_data, current_json = data, json_data
-        for _ in range(self.max_redirects + 1):
-            r = self.session.request(method=current_method, url=current_url, params=current_params, data=current_data, json=current_json, headers=current_headers, timeout=self.timeout, proxies=self.proxies, verify=self.verify_tls, allow_redirects=False, stream=True)
+        for hop in range(self.max_redirects + 1):
+            request = requests.Request(current_method, current_url, params=current_params, data=current_data,
+                                       json=current_json, headers=current_headers)
+            prepared = self.session.prepare_request(request)
+            if not valid_destination(prepared.url) or not same_origin(current_url, prepared.url, False):
+                return HttpResult(current_url, 0, {}, "", 0.0, "invalid request destination")
+            if self.scope_check is not None and not self.scope_check(prepared.url):
+                return HttpResult(current_url, 0, {}, "", 0.0, "request blocked: target outside scope")
+            if hop and self.wait_for_slot and not self.wait_for_slot(started + self.exchange_deadline):
+                raise requests.exceptions.ReadTimeout()
+            remaining = self.exchange_deadline - (time.perf_counter() - started)
+            if remaining <= 0:
+                raise requests.exceptions.ReadTimeout()
+            adapter = self.session.get_adapter(prepared.url)
+            r = adapter.send(prepared, timeout=min(self.timeout, remaining), proxies=self.proxies,
+                             verify=self.verify_tls, stream=True)
             try:
                 location = r.headers.get("Location") if r.is_redirect else None
                 if not location:
                     body, truncated = self._read_body(r)
                     return HttpResult(r.url, r.status_code, dict(r.headers), body, time.perf_counter() - started, None, truncated)
+                if any(ord(c) < 33 or ord(c) == 127 or c == chr(92) for c in location):
+                    raise ValueError("Invalid redirect")
                 next_url = urljoin(r.url, location)
+                if urlsplit(r.url).scheme == "https" and urlsplit(next_url).scheme == "http":
+                    return HttpResult(r.url, r.status_code, {}, "", 0.0, "redirect blocked: TLS downgrade")
                 if not self._redirect_allowed(r.url, next_url):
                     parts = split_url(next_url)
                     where = f"{parts[0]}://{parts[1]}:{parts[2]}" if parts else "an invalid URL"
                     body, truncated = self._read_body(r)
                     return HttpResult(next_url, r.status_code, dict(r.headers), body, time.perf_counter() - started, f"redirect blocked: {where} is outside scope (add it with --scope to allow it)", truncated)
-                cross_origin = not same_origin(r.url, next_url)
+                cross_origin = not same_origin(r.url, next_url, allow_https_upgrade=False)
                 new_method = _redirect_method(r.status_code, current_method)
                 body_dropped = new_method != current_method
                 if cross_origin and not body_dropped and (current_data is not None or current_json is not None):

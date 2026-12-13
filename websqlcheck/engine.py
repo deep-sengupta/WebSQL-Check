@@ -2,15 +2,22 @@ from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import parse_qsl, urlsplit
 import threading
+import time
+from itertools import islice
+from .report import safe_url, sensitive
 import json
 import re
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn
 from rich.console import Console
 from rich.text import Text
-from .request import Target, split_target, mutate_query, mutate_form, flatten_json, mutate_json, mutate_path, mutate_xml
+from .request import MAX_FIELDS, Target, split_target, mutate_query, mutate_form, flatten_json, mutate_json, mutate_path, mutate_xml
 from .http import HttpClient, DEFAULT_MAX_RESPONSE_BYTES
 from .scope import Scope
 from .detectors import ErrorDetector, BooleanDetector, TimeDetector, UnionDetector, DatabaseFingerprint
+
+MAX_TARGETS = 1000
+MAX_JOBS = 10000
+
 
 @dataclass
 class ScanConfig:
@@ -29,6 +36,21 @@ class ScanConfig:
     scope: object = None
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
 
+    def __post_init__(self):
+        for value, low, high, name in [
+            (self.workers, 1, 32, "workers"), (self.timeout, 1, 120, "timeout"),
+            (self.retries, 0, 5, "retries"), (self.delay, 2, 60, "delay"),
+            (self.baseline_requests, 1, 20, "baseline"),
+            (self.max_response_bytes, 1, 16 * 1024 * 1024, "max-response-bytes"),
+        ]:
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f"--{name} must be between {low} and {high}")
+        if self.rate != 0 and not 0.1 <= self.rate <= 1000:
+            raise ValueError("--rate must be zero or between 0.1 and 1000")
+        if self.workers * self.max_response_bytes > 128 * 1024 * 1024:
+            raise ValueError("Combined worker response limit exceeds 128 MiB")
+
+
 class Scanner:
     def __init__(self, config: ScanConfig, headers=None):
         self.config = config
@@ -44,6 +66,21 @@ class Scanner:
         self.scope = None
         self._warned = set()
         self._warn_lock = threading.Lock()
+        self._rate_lock = threading.Lock()
+        self._next_request = 0.0
+
+    def wait_for_slot(self, deadline=None):
+        if not self.config.rate:
+            return True
+        with self._rate_lock:
+            now = time.perf_counter()
+            slot = max(now, self._next_request)
+            if deadline is not None and slot >= deadline:
+                return False
+            self._next_request = slot + 1 / self.config.rate
+        if slot > now:
+            time.sleep(slot - now)
+        return True
 
     def resolve_scope(self, targets):
         spec = self.config.scope
@@ -67,41 +104,40 @@ class Scanner:
     def build_client(self, target_headers=None, target_url=None):
         merged = dict(self.headers)
         merged.update(target_headers or {})
-        delay = (1.0 / self.config.rate) if self.config.rate > 0 else 0.0
         scope = self.scope if self.scope is not None else Scope.from_targets([target_url or ""])
-        return HttpClient(self.config.timeout, self.config.proxy or None, merged, self.config.retries, delay, self.config.verify_tls, scope.allows, self.config.max_response_bytes)
+        client = HttpClient(self.config.timeout, self.config.proxy or None, merged, self.config.retries, 0, self.config.verify_tls, scope.allows, self.config.max_response_bytes)
+        client.wait_for_slot = self.wait_for_slot
+        return client
 
     def parameter_jobs(self, target: Target):
-        jobs = []
         query = split_target(target)
         for index, (name, value) in enumerate(query):
-            jobs.append(("query", name, value, index))
+            yield ("query", name, value, index)
         content = target.content_type.lower()
         if target.body and "application/x-www-form-urlencoded" in content:
-            for index, (name, value) in enumerate(parse_qsl(target.body, keep_blank_values=True)):
-                jobs.append(("form", name, value, index))
+            for index, (name, value) in enumerate(parse_qsl(target.body, keep_blank_values=True, max_num_fields=MAX_FIELDS)):
+                yield ("form", name, value, index)
         raw_path = urlsplit(target.url).path.split("/")
         for index, value in enumerate(raw_path):
             if value:
-                jobs.append(("path", f"path[{index}]", value, index))
+                yield ("path", f"path[{index}]", value, index)
         for header_name, header_value in target.headers.items():
-            if header_name.lower() in {"host", "content-length", "user-agent"}:
+            if sensitive(header_name) or header_name.lower() in {"host", "content-length", "user-agent"}:
                 continue
-            jobs.append(("header", header_name, header_value, header_name))
+            yield ("header", header_name, header_value, header_name)
         if target.body and "application/json" in content:
             try:
                 data = json.loads(target.body)
                 for path, value in flatten_json(data):
                     if isinstance(value, (str, int, float)):
-                        jobs.append(("json", ".".join(map(str, path)), str(value), path))
-            except (ValueError, TypeError):
-                pass
+                        yield ("json", ".".join(map(str, path)), str(value), path)
+            except (ValueError, TypeError, RecursionError):
+                raise ValueError("Invalid JSON body") from None
         if target.body and ("xml" in content or "application/soap" in content):
             for match in re.finditer(r">([^<>]+)<", target.body):
                 value = match.group(1).strip()
                 if value:
-                    jobs.append(("xml", f"xml[{match.start()}]", value, value))
-        return jobs
+                    yield ("xml", f"xml[{match.start()}]", value, value)
 
     def request_fn(self, client, target, kind, name, original, index, payload):
         if kind == "query":
@@ -126,14 +162,20 @@ class Scanner:
         return client.request(target.method, target.url, data=target.body or None)
 
     def scan_parameter(self, target, job):
-        kind, name, original, index = job
         client = self.build_client(target.headers, target.url)
+        try:
+            return self._scan_parameter(client, target, job)
+        finally:
+            client.session.close()
+
+    def _scan_parameter(self, client, target, job):
+        kind, name, original, index = job
         baseline_samples = []
         baseline_result = None
         for _ in range(max(1, self.config.baseline_requests)):
             result = client.request(target.method, target.url, data=target.body or None)
             if result.error:
-                self.warn_once((target.url, "baseline"), f"baseline request to {target.url} failed ({result.error}); this target was not tested.")
+                self.warn_once((safe_url(target.url), "baseline"), f"baseline request to {safe_url(target.url)} failed ({result.error}); this target was not tested.")
                 return []
             baseline_result = result
             baseline_samples.append(result.elapsed)
@@ -160,12 +202,21 @@ class Scanner:
 
     def scan(self, targets):
         jobs = []
+        targets = list(islice(targets, MAX_TARGETS + 1))
+        if len(targets) > MAX_TARGETS:
+            raise ValueError("Too many targets")
+        self.findings.clear()
+        self.errors.clear()
+        self._warned.clear()
         self.scope = self.resolve_scope(targets)
         for target in targets:
             if not self.in_scope(target.url):
-                self.warn_once((target.url, "scope"), f"{target.url} is outside the scope ({self.scope.describe()}) and was skipped.")
+                self.warn_once((safe_url(target.url), "scope"), f"{safe_url(target.url)} is outside the scope ({self.scope.describe()}) and was skipped.")
                 continue
-            jobs.extend((target, job) for job in self.parameter_jobs(target))
+            for job in self.parameter_jobs(target):
+                if len(jobs) >= MAX_JOBS:
+                    raise ValueError("Too many parameters across targets")
+                jobs.append((target, job))
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}"), BarColumn()) as progress:
             task = progress.add_task("Scanning", total=len(jobs))
             with ThreadPoolExecutor(max_workers=max(1, self.config.workers)) as pool:
@@ -176,8 +227,7 @@ class Scanner:
                         results = future.result()
                     except Exception as exc:
                         results = []
-                        self.errors.append((target.url, job[1], str(exc)))
-                        self.console.print(Text.assemble(("Warning: ", "yellow"), f"test failed for {job[1]} on {target.url}: {exc}"))
+                        self.warn_once((safe_url(target.url), job[0]), f"Request failed on {safe_url(target.url)} ({type(exc).__name__})")
                     self.findings.extend(results)
                     progress.advance(task)
         return self.findings
