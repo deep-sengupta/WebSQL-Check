@@ -4,7 +4,7 @@
 
 ## What it does
 
-WebSQL-Check tests common request inputs using:
+WebSQL-Check supports four detection techniques:
 
 * Error-based detection
 * Boolean-based detection
@@ -41,15 +41,18 @@ python websql_check.py -f urls.txt -o report.json --format json
 
 Supported report formats: `json`, `csv`, `html`
 
-### Scope and redirects
+## Security and Scope
 
-* By default WebSQL Check only talks to the hosts of the targets you give it. Redirects to any other host are **not** followed.
-* `--scope` takes host names (`example.com`), wildcards (`*.example.com`, subdomains only), `host:port`, IPs or CIDR ranges
-  (`10.0.0.0/24`), comma separated or repeated. It is matched against the host name only, never against paths or query strings,
-  and it is not a regex.
-* Credentials you pass with `-H` (Authorization, Cookie, API keys, ...) are never sent to a different origin, even if it is in scope.
-* Responses are truncated after `--max-response-bytes` (default 2 MiB) and each request has a wall-clock deadline of
-  `max(3 x --timeout, 5)` seconds.
+* Scans are restricted to the specified target hosts by default.
+* Custom scope supports hostnames, wildcards, IP addresses, ports, and CIDR ranges.
+* HTTPS to HTTP redirects are blocked.
+* Sensitive headers are removed during cross-origin redirects.
+* TLS certificate verification is enabled by default.
+* Common sensitive values are redacted from reports.
+* Existing report files are protected from accidental overwrites.
+* Response sizes and worker counts are limited.
+* Global request rate limiting is configurable.
+* Invalid inputs and malformed requests are rejected.
 
 ## Useful Options
 
@@ -60,11 +63,13 @@ Supported report formats: `json`, `csv`, `html`
 -p http://127.0.0.1:8080
 -w 10
 -t 10
+--rate 5
+--retries 1
 --scope "example.com,*.example.com"
 --max-response-bytes 2097152
 ```
 
-For all options:
+For all available options:
 
 ```bash
 python websql_check.py -h
@@ -88,3 +93,5 @@ python websql_check.py -f urls.txt
 ## Safety
 
 Use WebSQL-Check only on systems you own or have explicit permission to test.
+
+Review findings manually to confirm potential vulnerabilities.
